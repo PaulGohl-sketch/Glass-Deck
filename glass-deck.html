@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#080b0e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Glass Deck</title>
+<!--
+ARCHITECTURE
+  1. CORE    Pure functions, no DOM: day keys, night scoring, weekly recap, ride
+             verdict, tic-tac-toe AI, random helpers. Port this layer 1:1.
+  2. STORE   One JSON object in localStorage ("glassdeck.v1"). sanitize() is the
+             only way in, so imports and old data always end up in a valid shape.
+  3. WIDGETS One block per card. Each reads the store, draws, and writes back
+             through save(). No widget touches another widget's data.
+  4. EXPORT  { app, v, exportedAt, state, summary }. "state" restores the deck.
+             "summary" holds flat, ready-to-display values for native widgets.
+
+PORTING
+  iOS / Scriptable : home screen widgets are static pictures. They show values
+             and open a link on tap. Save the export as glassdeck.json in the
+             Scriptable folder in iCloud Drive and read "summary".
+  Android / KWGT + KLWP : read the file with
+             $wg("file:///Kustom/glassdeck.json", json, ".summary.did.label")$
+             Kustom caches files, so change a dummy parameter or use a Flow.
+             Live checklists there are native globals plus touch actions.
+  Rain       fetch Open-Meteo natively in both; do not rely on exported weather.
+  Games, spinner and orb need a live canvas, so they stay in the web version.
+  A starter script and formulas are in the Backup sheet of the app.
+-->
+<style>
+:root{
+  --ink:#080b0e; --text:#eef4f4; --soft:rgba(228,240,240,.68); --faint:rgba(228,240,240,.5);
+  --line:rgba(255,255,255,.1); --fill:rgba(255,255,255,.07); --fill2:rgba(255,255,255,.13);
+  --ice:#b9ebe6; --go:#8fe6b4; --warn:#f6c577; --stop:#ff9384;
+  --r:30px; --r2:18px;
+  --font:ui-rounded,"SF Pro Rounded",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+*{box-sizing:border-box;margin:0;-webkit-tap-highlight-color:transparent}
+[hidden]{display:none!important}
+html{background:var(--ink);color-scheme:dark;-webkit-text-size-adjust:100%}
+body{font:400 16px/1.4 var(--font);color:var(--text);min-height:100dvh;
+  padding:calc(env(safe-area-inset-top) + 18px) 16px calc(env(safe-area-inset-bottom) + 108px)}
+.bg{position:fixed;inset:-10%;z-index:-1;background:
+  radial-gradient(46% 34% at 12% 10%,#1b5a5e 0,transparent 100%),
+  radial-gradient(44% 32% at 96% 34%,#6b3a24 0,transparent 100%),
+  radial-gradient(56% 36% at 28% 72%,#173c56 0,transparent 100%),
+  radial-gradient(40% 26% at 88% 96%,#2b5b45 0,transparent 100%),var(--ink)}
+button,input,textarea,select{font:inherit;color:inherit}
+button{border:0;background:none;cursor:pointer;touch-action:manipulation}
+:focus-visible{outline:2px solid var(--ice);outline-offset:2px}
+h1{font-size:28px;font-weight:700;letter-spacing:-.02em;line-height:1.1}
+h2{font-size:17px;font-weight:650;letter-spacing:-.01em}
+.num{font-variant-numeric:tabular-nums}
+.soft{color:var(--soft)} .small{font-size:14px} .tiny{font-size:13px}
+.go{color:var(--go)} .warn{color:var(--warn)} .stop{color:var(--stop)} .ice{color:var(--ice)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+
+.wrap{max-width:1140px;margin:0 auto}
+.top{padding:4px 4px 18px}
+.deck{display:grid;gap:14px;grid-template-columns:minmax(0,1fr);align-items:start}
+@media(min-width:760px){.deck{grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}}
+@media(min-width:1100px){.deck{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .deck[data-n="2"]{grid-template-columns:repeat(2,minmax(0,1fr));max-width:820px}}
+
+.glass{background:linear-gradient(165deg,rgba(255,255,255,.115),rgba(255,255,255,.04) 45%,rgba(255,255,255,.055));
+  -webkit-backdrop-filter:blur(26px) saturate(150%);backdrop-filter:blur(26px) saturate(150%);
+  border:1px solid var(--line);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.26),inset 1px 0 0 rgba(255,255,255,.06),inset 0 -1px 0 rgba(255,255,255,.05),0 18px 40px -18px rgba(0,0,0,.7)}
+.card{border-radius:var(--r);corner-shape:squircle;padding:18px;overflow:hidden;position:relative}
+.card>.row:first-child{min-height:44px;margin-bottom:10px}
+@supports(corner-shape:squircle){.card{border-radius:46px}.item,.slot,.cell,.key,.btn,.field input,.sheet{corner-shape:squircle}}
+
+.btn{min-height:44px;padding:0 16px;border-radius:16px;background:var(--fill);border:1px solid var(--line);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.14);font-weight:600;font-size:15px;transition:background .15s,transform .15s}
+.btn:active{transform:scale(.97);background:var(--fill2)}
+.btn.main{background:var(--ice);color:#0a1f1e;border-color:transparent}
+.btn.quiet{background:none;border-color:transparent;box-shadow:none;color:var(--soft);padding:0 10px;margin-right:-10px}
+.btn.wide{width:100%}
+.btn:disabled{opacity:.45}
+
+/* checklists */
+.items{display:grid;gap:8px}
+.item{display:flex;align-items:center;gap:14px;width:100%;min-height:54px;padding:0 16px;border-radius:var(--r2);text-align:left;
+  background:var(--fill);border:1px solid transparent;font-size:17px;font-weight:550;transition:background .2s,color .2s}
+.item .box{flex:none;width:26px;height:26px;border-radius:50%;border:2px solid rgba(255,255,255,.4);display:grid;place-items:center;transition:.2s}
+.item .box svg{width:14px;height:14px;stroke:#0a1f1e;stroke-width:3.4;fill:none;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:24;stroke-dashoffset:24;transition:stroke-dashoffset .25s}
+.item[aria-checked=true]{background:rgba(255,255,255,.035);color:var(--soft)}
+.item[aria-checked=true] .box{background:var(--go);border-color:var(--go)}
+.item[aria-checked=true] .box svg{stroke-dashoffset:0}
+.bar{height:8px;border-radius:9px;background:var(--fill);overflow:hidden;margin-bottom:14px}
+.bar i{display:block;height:100%;width:100%;border-radius:9px;background:var(--go);transform-origin:left;transition:transform .4s cubic-bezier(.2,.8,.2,1)}
+.pips{display:flex;gap:7px;margin-bottom:14px}
+.pips i{flex:1;height:8px;border-radius:9px;background:var(--fill2);transition:background .25s}
+.pips i.on{background:var(--go)}
+.foot{min-height:44px;margin-top:8px}
+#did h2{font-size:24px;font-weight:800;letter-spacing:-.01em}
+
+/* commute */
+.slots{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.slot{text-align:left;padding:14px;border-radius:22px;background:var(--fill);border:1px solid transparent;display:flex;flex-direction:column;min-width:0}
+.slot[aria-pressed=true]{border-color:rgba(255,255,255,.34);background:rgba(255,255,255,.1)}
+.slot b{font-size:32px;font-weight:700;letter-spacing:-.03em;line-height:1.15}
+.slot .v{font-size:17px;font-weight:700;margin-top:10px;line-height:1.2}
+.slot .rec{font-weight:600;font-size:15px;margin-top:2px;line-height:1.3}
+.slot .meta{margin-top:auto;padding-top:10px}
+.strip{margin-top:16px;position:relative}
+.strip svg{display:block;width:100%;height:58px;overflow:visible}
+.ticks{display:flex;justify-content:space-between;margin-top:4px;font-size:12px;color:var(--soft)}
+.windows{margin-top:10px;font-size:15px}
+
+/* sleep */
+.grade{font-size:76px;font-weight:750;line-height:.9;letter-spacing:-.04em}
+.score{display:flex;gap:18px;align-items:center;margin:2px 0 14px}
+.why{list-style:none;padding:0;display:grid;gap:5px;font-size:15px;color:var(--soft)}
+.week{display:grid;grid-template-columns:repeat(7,1fr);gap:6px;height:148px;margin:6px 0 16px}
+.night{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:5px;height:100%;min-width:0;padding:0;font-size:13px}
+.night i{width:100%;max-width:30px;border-radius:9px;background:var(--fill2);min-height:4px}
+.night .g{font-weight:750}
+.facts{display:grid;gap:11px;margin:0}
+.facts div{display:flex;justify-content:space-between;gap:14px;font-size:15px}
+.facts dt{color:var(--soft);flex:none} .facts dd{margin:0;text-align:right;font-weight:600}
+.verdict{margin-top:16px;padding-top:14px;border-top:1px solid var(--line);font-size:16px}
+.arrow{width:44px;height:44px;font-size:22px;color:var(--soft)} .arrow:disabled{opacity:.25}
+
+/* hangman */
+.hm{display:grid;grid-template-columns:96px minmax(0,1fr);gap:16px;align-items:center;margin-bottom:14px}
+.word{display:flex;flex-wrap:wrap;gap:8px 5px;min-height:38px}
+.word span{flex:0 1 24px;min-width:14px;height:36px;border-bottom:2px solid rgba(255,255,255,.4);text-align:center;font-size:23px;font-weight:700;line-height:34px}
+.word .lost{color:var(--stop)}
+.kb{display:grid;gap:6px}
+.kb div{display:flex;gap:4px;justify-content:center}
+.key{flex:1 1 0;max-width:42px;min-width:0;height:46px;padding:0;border-radius:11px;background:var(--fill2);font-weight:650;font-size:17px;box-shadow:inset 0 1px 0 rgba(255,255,255,.16)}
+.key:active{background:rgba(255,255,255,.3)}
+.key.hit{background:var(--go);color:#0a1f1e;opacity:1} .key.miss{background:transparent;box-shadow:none;color:rgba(255,255,255,.28)}
+.end{display:grid;gap:10px;align-content:center;text-align:center;min-height:150px}
+
+/* tic-tac-toe */
+.board{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;max-width:300px;margin:14px auto}
+.cell{aspect-ratio:1;border-radius:20px;background:var(--fill);display:grid;place-items:center;border:1px solid transparent;padding:0}
+.cell svg{width:46%;fill:none;stroke-width:9;stroke-linecap:round}
+.cell.win{background:rgba(255,255,255,.17);border-color:rgba(255,255,255,.4)}
+.tally{display:grid;grid-template-columns:repeat(3,1fr);text-align:center}
+.tally b{display:block;font-size:26px;line-height:1.15}
+.seg{display:flex;background:var(--fill);border-radius:15px;padding:3px}
+.seg button{flex:1;min-height:44px;border-radius:12px;font-weight:600;font-size:15px;color:var(--soft);padding:0 10px}
+.seg button[aria-pressed=true]{background:rgba(255,255,255,.17);color:var(--text);box-shadow:inset 0 1px 0 rgba(255,255,255,.25)}
+
+/* canvases */
+canvas{display:block;width:100%;height:270px;touch-action:none;cursor:grab;border-radius:20px}
+#orbC{touch-action:manipulation;cursor:pointer}
+.big{font-size:34px;font-weight:700;letter-spacing:-.03em;line-height:1.05}
+
+/* tab bar */
+.tabs{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom) + 14px);z-index:5;display:flex;border-radius:26px;padding:5px;width:min(340px,calc(100% - 32px));background-color:rgba(14,20,24,.62)}
+.tabs button{flex:1;height:50px;border-radius:21px;font-weight:650;color:var(--soft)}
+.tabs button[aria-selected=true]{background:rgba(255,255,255,.16);color:var(--text);box-shadow:inset 0 1px 0 rgba(255,255,255,.28)}
+
+/* sheets */
+dialog{margin:auto auto 0;width:100%;max-width:520px;max-height:92dvh;border:0;background:none;color:inherit;padding:0 8px calc(env(safe-area-inset-bottom) + 8px);overflow:visible}
+dialog::backdrop{background:rgba(3,6,8,.62)}
+dialog[open]{animation:up .28s cubic-bezier(.2,.85,.25,1)}
+@keyframes up{from{transform:translateY(40px);opacity:0}}
+@media(min-width:760px){dialog{margin:auto}}
+.sheet{border-radius:32px;padding:20px;max-height:calc(92dvh - 16px);overflow:auto;overscroll-behavior:contain;background-color:rgba(16,23,27,.9)}
+.form{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;margin-top:12px}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
+.field{display:grid;gap:6px;font-size:14px;color:var(--soft);min-width:0}
+.field input,textarea{width:100%;min-width:0;min-height:50px;border-radius:15px;border:1px solid var(--line);background:rgba(0,0,0,.28);padding:0 14px;font-size:17px;color:var(--text);-webkit-appearance:none;appearance:none}
+textarea{min-height:84px;padding:12px 14px;font:13px/1.4 ui-monospace,Menlo,monospace;resize:vertical}
+.switch{display:flex;align-items:center;justify-content:space-between;width:100%;min-height:52px;padding:0;text-align:left;font-weight:550}
+.switch i{width:54px;height:32px;border-radius:20px;background:var(--fill2);padding:3px;transition:.2s}
+.switch i::after{content:"";display:block;width:26px;height:26px;border-radius:50%;background:#fff;transition:.2s}
+.switch[aria-checked=true] i{background:#4fbf82}.switch[aria-checked=true] i::after{transform:translateX(22px)}
+.err{color:var(--stop);font-size:14px}
+.days{display:flex;gap:5px}
+.days button{flex:1;height:44px;border-radius:12px;background:var(--fill);color:var(--soft);font-size:14px;font-weight:600;padding:0}
+.days button[aria-pressed=true]{background:var(--ice);color:#0a1f1e}
+details summary{min-height:44px;display:flex;align-items:center;font-weight:600;cursor:pointer}
+details summary::after{content:'+';margin-left:auto;font-size:22px;color:var(--soft)}details[open] summary::after{content:'–'}
+details p{font-size:14px;color:var(--soft);margin-bottom:10px}
+pre{background:rgba(0,0,0,.35);border-radius:14px;padding:12px;font:12px/1.5 ui-monospace,Menlo,monospace;overflow:auto;max-height:220px;margin-bottom:10px;-webkit-user-select:all;user-select:all}
+.toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 88px);transform:translateX(-50%);z-index:20;display:flex;align-items:center;gap:8px;border-radius:18px;padding:0 8px 0 16px;min-height:48px;width:max-content;max-width:calc(100% - 32px);font-size:15px;background-color:rgba(14,20,24,.88)}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="bg"></div>
+<div class="wrap">
+  <header class="top row"><h1 id="today"></h1><button class="btn" id="openBackup">Backup</button></header>
+
+  <main>
+    <section class="deck" id="p-today" role="tabpanel" aria-label="Today">
+      <article class="card glass" id="todo">
+        <div class="row"><h2>To-do</h2><span class="soft num" id="todoCount" aria-live="polite"></span></div>
+        <div class="bar"><i id="todoBar"></i></div>
+        <div class="items" id="todoItems"></div>
+        <div class="row foot"><span class="small soft" id="todoMsg"></span><button class="btn quiet" id="todoReset">Reset day</button></div>
+      </article>
+
+      <article class="card glass" id="did">
+        <div class="row"><h2>DID I…?</h2><span class="soft num" id="didCount" aria-live="polite"></span></div>
+        <div class="pips" id="didPips"></div>
+        <div class="items" id="didItems"></div>
+        <div class="row foot"><span class="small soft" id="didMsg"></span><button class="btn quiet" id="didReset">Clear</button></div>
+      </article>
+
+      <article class="card glass" id="commute">
+        <div class="row"><h2>Bike commute</h2><button class="btn quiet" id="openCommute"></button></div>
+        <div id="rideBody"></div>
+      </article>
+    </section>
+
+    <section class="deck" id="p-sleep" role="tabpanel" aria-label="Sleep" data-n="2" hidden>
+      <article class="card glass" id="sleep">
+        <div class="row"><h2>Last night</h2><span class="soft small" id="sleepDate"></span></div>
+        <div id="sleepBody"></div>
+        <button class="btn main wide" id="logNight" style="margin-top:16px"></button>
+      </article>
+      <article class="card glass" id="recap">
+        <div class="row"><div><h2>Weekly recap</h2><span class="soft tiny num" id="weekLabel"></span></div>
+          <div style="margin-right:-10px"><button class="arrow" id="weekPrev" aria-label="Previous week">‹</button><button class="arrow" id="weekNext" aria-label="Next week">›</button></div></div>
+        <div id="recapBody"></div>
+      </article>
+    </section>
+
+    <section class="deck" id="p-play" role="tabpanel" aria-label="Play" hidden>
+      <article class="card glass" id="hangman">
+        <div class="row"><h2>Hangman</h2><span class="soft small num" id="hmTally"></span></div>
+        <div class="hm">
+          <svg id="wheel" viewBox="0 0 100 100" role="img" aria-label="Wheel with one spoke per remaining miss"></svg>
+          <div><div class="small soft num" id="hmInfo" style="margin-bottom:8px" aria-live="polite"></div><div class="word" id="hmWord"></div></div>
+        </div>
+        <div class="kb" id="kb"></div><div class="end" id="hmEnd" hidden></div>
+      </article>
+
+      <article class="card glass" id="ttt">
+        <div class="row"><h2>Tic-tac-toe</h2><button class="btn quiet" id="tttReset">Reset score</button></div>
+        <div class="seg" id="tttLevel" role="group" aria-label="AI strength"><button data-l="easy">Easy</button><button data-l="normal">Normal</button><button data-l="hard">Hard</button></div>
+        <div class="board" id="board"></div>
+        <div class="row" style="min-height:44px;margin-bottom:10px"><span id="tttMsg" aria-live="polite"></span><button class="btn" id="tttNew">New round</button></div>
+        <div class="tally num" id="tttTally"></div>
+      </article>
+
+      <article class="card glass" id="spinner">
+        <div class="row"><h2>Fidget spinner</h2><button class="btn quiet" id="flick">Flick</button></div>
+        <canvas id="spinC" role="img" aria-label="Fidget spinner. Swipe across it to spin."></canvas>
+        <div class="row" style="margin-top:8px"><div><span class="big num" id="rpm">0</span> <span class="soft">RPM</span></div><span class="soft small num" id="rpmBest"></span></div>
+      </article>
+
+      <article class="card glass" id="orb">
+        <div class="row"><h2>Plasma orb</h2><button class="btn quiet" id="breathe" aria-pressed="false">Breathe with it</button></div>
+        <canvas id="orbC" role="img" aria-label="Glowing plasma orb. Tap to send a ripple through it."></canvas>
+        <p class="soft small" id="orbMsg" style="text-align:center;margin-top:8px" aria-live="off">Tap the orb</p>
+      </article>
+    </section>
+  </main>
+</div>
+
+<nav class="tabs glass" role="tablist"><button role="tab" data-t="today">Today</button><button role="tab" data-t="sleep">Sleep</button><button role="tab" data-t="play">Play</button></nav>
+
+<dialog id="dSleep" aria-labelledby="dsT"><form class="sheet glass" id="sleepForm" novalidate>
+  <div class="row"><h2 id="dsT">Log a night</h2><button type="button" class="btn quiet" data-close>Close</button></div>
+  <div class="form">
+    <label class="field">Woke up on<input type="date" id="fDate" required></label>
+    <div class="two"><label class="field">Asleep from<input type="time" id="fFrom" required></label><label class="field">to<input type="time" id="fTo" required></label></div>
+    <label class="field"><span id="fHLabel"></span><input type="number" id="fH" inputmode="decimal" min="0.5" max="20" step="any" required></label>
+    <button type="button" class="switch" role="switch" id="fSolid" aria-checked="true"><span>Slept through without waking</span><i></i></button>
+    <label class="field">Honestly, until what time were you on your phone?<input type="time" id="fPhone" required></label>
+    <label class="field">Sleep goal in hours (used for every score)<input type="number" id="fGoal" inputmode="decimal" min="5" max="12" step="any"></label>
+    <p id="fPreview" class="small" aria-live="polite"></p>
+    <button class="btn main wide">Save night</button>
+    <button type="button" class="btn wide" id="fDelete">Delete this night</button>
+  </div>
+</form></dialog>
+
+<dialog id="dRide" aria-labelledby="drT"><div class="sheet glass">
+  <div class="row"><h2 id="drT">Commute settings</h2><button class="btn quiet" data-close>Done</button></div>
+  <div class="form">
+    <div class="field"><span>Location</span><div class="seg" id="locSeg"><button data-loc="Wassenberg">Wassenberg</button><button data-loc="Birgelen">Birgelen</button><button data-loc="gps">Use GPS</button></div></div>
+    <form id="locForm" class="field"><label for="locQ">Another place, or coordinates like 51.10, 6.17</label><div class="row"><input id="locQ" autocomplete="off" placeholder="Place name"><button class="btn" style="min-height:50px">Set</button></div></form>
+    <p class="small soft" id="locMsg" aria-live="polite"></p>
+    <div id="slotForm" class="form" style="margin:0"></div>
+    <label class="field">Ride length in minutes<input type="number" id="rideMin" inputmode="numeric" min="5" max="120"></label>
+  </div>
+</div></dialog>
+
+<dialog id="dBackup" aria-labelledby="dbT"><div class="sheet glass">
+  <div class="row"><h2 id="dbT">Backup</h2><button class="btn quiet" data-close>Close</button></div>
+  <div class="form">
+    <p class="small" id="saveState"></p>
+    <div class="two"><button class="btn main" id="exFile">Export JSON</button><button class="btn" id="exCopy">Copy JSON</button></div>
+    <label class="field">Import: choose a file or paste the JSON<textarea id="imText" spellcheck="false" autocapitalize="off"></textarea></label>
+    <div class="two"><button class="btn" id="imFileBtn">Choose file</button><button class="btn" id="imGo">Import text</button></div>
+    <input type="file" id="imFile" accept=".json,application/json" hidden>
+    <p class="small" id="imMsg" aria-live="polite"></p>
+    <details><summary>Use it in native widgets</summary>
+      <p>The export has a “summary” block with finished values. Native widgets read that block instead of redoing the logic. They show the last export, so export again after changes.</p>
+      <p><b>iPhone, Scriptable.</b> Save the export as glassdeck.json in the Scriptable folder in iCloud Drive, then add this script:</p>
+      <pre id="scr"></pre><button class="btn wide" id="scrCopy" style="margin-bottom:14px">Copy script</button>
+      <p><b>Android, KWGT or KLWP.</b> Put glassdeck.json in the Kustom folder and use formulas like these:</p>
+      <pre>$wg("file:///Kustom/glassdeck.json", json, ".summary.todo.label")$
+$wg("file:///Kustom/glassdeck.json", json, ".summary.did.label")$
+$wg("file:///Kustom/glassdeck.json", json, ".summary.sleep.grade")$</pre>
+      <p>Games, spinner and orb need a live canvas and stay in this web version. Fetch the rain forecast natively so it stays current.</p>
+    </details>
+  </div>
+</div></dialog>
+<div class="toast glass" id="toast" role="status" hidden></div>
+
+<script type="text/plain" id="scriptable">
+const fm = FileManager.iCloud();
+const file = fm.joinPath(fm.documentsDirectory(), "glassdeck.json");
+await fm.downloadFileFromiCloud(file);
+const s = JSON.parse(fm.readString(file)).summary;
+const f = new DateFormatter(); f.dateFormat = "yyyy-MM-dd";
+const fresh = s.day === f.string(new Date());
+
+const w = new ListWidget();
+w.backgroundColor = new Color("#10171b");
+const line = (text, size, color) => {
+  const t = w.addText(text);
+  t.font = Font.semiboldRoundedSystemFont(size);
+  t.textColor = new Color(color);
+  w.addSpacer(4);
+};
+line("To-do", 13, "#9fb0b0");
+line(fresh ? s.todo.label : "0/4 done", 22, "#eef4f4");
+line("Sleep " + (s.sleep.grade || "–"), 17, "#b9ebe6");
+line(s.sleep.weekVerdict, 12, "#9fb0b0");
+Script.setWidget(w);
+if (!config.runsInWidget) await w.presentSmall();
+Script.complete();
+</script>
+
+<script>
+'use strict';
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const clamp=(x,a,b)=>Math.min(b,Math.max(a,x));
+
+/* ───────────── 1. CORE: pure logic, no DOM ───────────── */
+const pad=n=>String(n).padStart(2,'0');
+const dayKey=(d=new Date())=>d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());
+const keyDate=k=>{const[y,m,d]=k.split('-').map(Number);return new Date(y,m-1,d)};
+const addDays=(k,n)=>{const d=keyDate(k);d.setDate(d.getDate()+n);return dayKey(d)};
+const fmtDay=(k,o={weekday:'short',day:'numeric',month:'short'})=>keyDate(k).toLocaleDateString('en-GB',o);
+const mins=t=>{const[h,m]=t.split(':').map(Number);return h*60+m};
+const clock=m=>{m=((Math.round(m)%1440)+1440)%1440;return pad(Math.floor(m/60))+':'+pad(m%60)};
+const dur=h=>{const m=Math.round(h*60);return Math.floor(m/60)+' h'+(m%60?' '+m%60+' min':'')};
+const mean=a=>a.reduce((x,y)=>x+y,0)/a.length;
+const spread=a=>{const m=mean(a);return Math.sqrt(mean(a.map(x=>(x-m)**2)))};
+
+// Unbiased integer from the system's cryptographic random source.
+function rand(n){const b=new Uint32Array(1),lim=Math.floor(2**32/n)*n;do crypto.getRandomValues(b);while(b[0]>=lim);return b[0]%n}
+const rand01=()=>rand(2**30)/2**30;
+function weighted(items,w){let r=rand01()*w.reduce((a,b)=>a+b,0);for(let i=0;i<items.length;i++)if((r-=w[i])<0)return items[i];return items.at(-1)}
+
+// Evening times wrap past midnight: 00:30 counts as later than 23:30.
+const night=t=>{const m=typeof t==='string'?mins(t):t;return m<720?m+1440:m};
+const span=(from,to)=>((mins(to)-mins(from)+1440)%1440||1440)/60;
+const phoneGap=n=>{let g=mins(n.from)-mins(n.phone);if(g>720)g-=1440;if(g<-720)g+=1440;return g};
+const gradeOf=s=>s>=88?'A':s>=75?'B':s>=62?'C':s>=50?'D':s>=35?'E':'F';
+const gradeTone=g=>'AB'.includes(g)?'go':'CD'.includes(g)?'warn':'stop';
+
+/* Score: duration 45, phone gap 25, unbroken 15, regular bedtime 15.
+   Regularity needs two earlier nights; until then the other parts scale to 100. */
+function scoreNight(n,goal,earlier=[]){
+  const short=goal-n.h, gap=phoneGap(n), why=[];
+  const loss={hours:0,phone:0,broken:0,rhythm:0};
+  if(short>.25)loss.hours=45*clamp(short/3.5,0,1);else if(-short>2)loss.hours=6;
+  loss.phone=25*clamp(1-gap/60,0,1);
+  if(!n.solid)loss.broken=12;
+  let max=85,off=0;
+  if(earlier.length>1){max=100;off=Math.abs(night(n.from)-mean(earlier.map(e=>night(e.from))));loss.rhythm=15*clamp((off-20)/90,0,1)}
+  let s=100*(max-loss.hours-loss.phone-loss.broken-loss.rhythm)/max;
+  if(short>4)s=Math.min(s,34);else if(short>2.5)s=Math.min(s,55);
+  s=Math.round(clamp(s,0,100));
+  if(short>.25)why.push([loss.hours,dur(short)+' under your goal']);
+  if(-short>2)why.push([6,dur(-short)+' over your goal']);
+  if(gap<0)why.push([25,'On the phone after your sleep start time']);
+  else if(gap<60)why.push([loss.phone,gap<1?'Phone right up to sleep':'Phone only '+Math.round(gap)+' min before sleep']);
+  if(!n.solid)why.push([12,'Woke up during the night']);
+  if(loss.rhythm>2)why.push([loss.rhythm,'Bedtime '+Math.round(off)+' min off your usual']);
+  why.sort((a,b)=>b[0]-a[0]);
+  const reasons=why.map(x=>x[1]).slice(0,3);
+  if(!reasons.length)reasons.push('Enough hours, phone away early, no interruptions');
+  return{score:s,grade:gradeOf(s),reasons,loss,gap};
+}
+function scored(sleep,key){
+  const n=sleep.nights[key];if(!n)return null;
+  const prev=Object.keys(sleep.nights).filter(k=>k<key&&k>=addDays(key,-14)).sort().slice(-7).map(k=>sleep.nights[k]);
+  return{key,...n,...scoreNight(n,sleep.goal,prev)};
+}
+function weekRecap(sleep,end){
+  const keys=[...Array(7)].map((_,i)=>addDays(end,i-6));
+  const all=keys.map(k=>scored(sleep,k)), ns=all.filter(Boolean);
+  const r={keys,all,count:ns.length};
+  if(!ns.length)return r;
+  r.avgH=mean(ns.map(n=>n.h));r.score=Math.round(mean(ns.map(n=>n.score)));r.grade=gradeOf(r.score);
+  r.phone=mean(ns.map(n=>night(n.phone)));r.gap=mean(ns.map(n=>n.gap));
+  const rank=[...ns].sort((a,b)=>b.score-a.score||b.h-a.h);r.best=rank[0];r.worst=rank.at(-1);
+  if(ns.length>1)r.vary=Math.round((spread(ns.map(n=>night(n.from)))+spread(ns.map(n=>mins(n.to))))/2);
+  const before=[...Array(7)].map((_,i)=>sleep.nights[addDays(end,i-13)]).filter(Boolean);
+  if(before.length>1&&ns.length>1)r.trend={d:Math.round(r.phone-mean(before.map(n=>night(n.phone)))),vs:'than the week before'};
+  else if(ns.length>3){const h=ns.length>>1;r.trend={d:Math.round(mean(ns.slice(-h).map(n=>night(n.phone)))-mean(ns.slice(0,h).map(n=>night(n.phone)))),vs:'than early in the week'}}
+  const weak=['hours','phone','broken','rhythm'].map(k=>[k,mean(ns.map(n=>n.loss[k]))]).sort((a,b)=>b[1]-a[1])[0];
+  const tip={hours:'More hours would help most.',phone:'Putting the phone away earlier would help most.',broken:'Interruptions cost you the most.',rhythm:'A steadier bedtime would help most.'}[weak[0]];
+  r.verdict=(r.score>=88?'Excellent week.':r.score>=75?'Good week.':r.score>=62?'Decent week.':r.score>=50?'Mixed week.':'Rough week.')+(weak[1]>3?' '+tip:' Keep doing this.');
+  return r;
+}
+
+/* Rain logic. q = 15-minute rows {t: ms at END of the interval, mm}. */
+function rideVerdict(fc,start,rideMin){
+  const a=start-5*6e4,b=start+rideMin*6e4;let mm=0,peak=0,prob=0;
+  for(const x of fc.q){const s=x.t-9e5,o=Math.min(b,x.t)-Math.max(a,s);if(o>0){mm+=x.mm*o/9e5;peak=Math.max(peak,x.mm*4)}}
+  let temp=null,gust=0,code=0,known=false;
+  for(const x of fc.h){
+    if(x.t>a&&x.t-36e5<b)prob=Math.max(prob,x.prob);
+    if(Math.abs(x.t-start)<=18e5){temp=x.temp;known=true}
+    if(x.t>=a-18e5&&x.t<=b+18e5){gust=Math.max(gust,x.gust);code=Math.max(code,x.code)}
+  }
+  if(!known)return null;
+  const snow=(code>=71&&code<=77)||code===85||code===86, ice=[56,57,66,67].includes(code), storm=code>=95;
+  const o=(level,tone,head,rec,de,why='')=>({level,tone,head,rec,de,why,mm,peak,prob,temp,gust});
+  if(storm)return o('skip','stop','Thunderstorm','Skip the bike','Gewitter, Rad stehen lassen');
+  if(ice||snow)return o('skip','stop',ice?'Freezing rain':'Snow','Skip the bike',ice?'Eisregen, Rad stehen lassen':'Schnee, Rad stehen lassen');
+  if(gust>=65)return o('skip','stop','Stormy wind','Skip the bike','Sturm, Rad stehen lassen');
+  if(mm>=1.5||peak>=5)return o('skip','stop','You’ll get soaked','Skip the bike','Starkregen, Rad stehen lassen');
+  if(mm>=.2||peak>=1.2||(prob>=70&&mm>0))return o('wet','warn','Likely wet','Rain gear','Regenkleidung anziehen');
+  const cold=temp<=1?'Watch for ice':'';
+  if(mm>0||prob>=35)return o('maybe','warn','Might get wet','Ride bike, pack a jacket','Rad geht, Regenjacke mitnehmen',cold);
+  return o('dry','go','You’ll stay dry','Ride bike','Trocken, nimm das Rad',cold);
+}
+function rainWindows(fc,key,from=0){
+  const a=+keyDate(key),b=+keyDate(addDays(key,1)),out=[];
+  for(const x of fc.q){if(x.t<=a||x.t>b||x.mm<.1)continue;const s=x.t-9e5,l=out.at(-1);
+    if(l&&s-l.b<=9e5){l.b=x.t;l.mm+=x.mm}else out.push({a:s,b:x.t,mm:x.mm})}
+  return out.filter(w=>w.b>from);
+}
+function nextRide(slot,now,rideMin){
+  if(!slot.days.length)return null;
+  for(let i=0;i<8;i++){const k=addDays(dayKey(new Date(now)),i),d=keyDate(k);if(!slot.days.includes(d.getDay()))continue;
+    d.setMinutes(mins(slot.time));if(+d+rideMin*6e4>now)return{key:k,at:+d}}
+  return null;
+}
+
+/* Tic-tac-toe. Minimax rates every move, then a weighted draw picks one:
+   temperature sets how often weaker moves slip in, and moves that would replay
+   a recent game are made much less likely. */
+const LINES=[[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+const winLine=b=>LINES.find(l=>b[l[0]]&&b[l[0]]===b[l[1]]&&b[l[0]]===b[l[2]]);
+const free=b=>b.map((v,i)=>v?-1:i).filter(i=>i>=0);
+function minimax(b,me,d){
+  if(winLine(b))return me?d-10:10-d;const f=free(b);if(!f.length)return 0;
+  let best=me?-99:99;for(const i of f){b[i]=me?'O':'X';const s=minimax(b,!me,d+1);b[i]='';best=me?Math.max(best,s):Math.min(best,s)}return best;
+}
+function aiMove(board,level,moves,log){
+  const b=[...board],f=free(b);
+  const sc=f.length===9?f.map(()=>0):f.map(i=>{b[i]='O';const s=minimax(b,false,1);b[i]='';return s});
+  const top=Math.max(...sc),T={easy:7,normal:2.2,hard:.01}[level];
+  if(level!=='easy'&&top===9)return weighted(f,sc.map(s=>s===9?1:0));
+  return weighted(f,f.map((i,k)=>{const next=moves+i;return Math.exp((sc[k]-top)/T)*.25**Math.min(5,log.filter(g=>g.startsWith(next)).length)+1e-300}));
+}
+
+/* ───────────── 2. STORE ───────────── */
+const KEY='glassdeck.v1',WX='glassdeck.weather';
+const PLACES={Wassenberg:{name:'Wassenberg',lat:51.1,lon:6.17},Birgelen:{name:'Birgelen',lat:51.116,lon:6.15}};
+const TODO=[['water','3 L Water'],['steps','15.000 Steps'],['sun','Sun embraced'],['sleep','Good Sleepcycle']];
+const DID=[['keys','Keys'],['airpods','AirPods'],['wallet','Wallet'],['powerbank','Power Bank']];
+const SLOTS=[{id:'school',time:'07:25',days:[1,2,3,4,5]},{id:'training',time:'17:30',days:[0,1,2,3,4,5,6]}];
+const SLOT_NAMES={school:['School by bike','Schule'],training:['Training by bike','Training']};
+const isTime=t=>typeof t==='string'&&/^([01]\d|2[0-3]):[0-5]\d$/.test(t);
+const isDay=k=>typeof k==='string'&&/^\d{4}-\d\d-\d\d$/.test(k)&&dayKey(keyDate(k))===k;
+const num=(x,a,b,d)=>typeof x==='number'&&isFinite(x)?clamp(x,a,b):d;
+const int=x=>Math.round(num(x,0,1e6,0));
+function sanitize(r){
+  const o=x=>x&&typeof x==='object'&&!Array.isArray(x)?x:{};r=o(r);
+  const t=o(r.todo),d=o(r.did),s=o(r.sleep),c=o(r.commute),l=o(c.loc),h=o(r.hangman),g=o(r.ttt),hc=o(h.cur);
+  const ticks=(x,list)=>Object.fromEntries(list.filter(([k])=>o(x)[k]===true).map(([k])=>[k,true]));
+  const nights={};
+  for(const[k,n]of Object.entries(o(s.nights)))if(isDay(k)&&n&&isTime(n.from)&&isTime(n.to)&&isTime(n.phone)&&typeof n.h==='number'&&n.h>0&&n.h<=20)
+    nights[k]={h:n.h,from:n.from,to:n.to,solid:n.solid===true,phone:n.phone};
+  const okLoc=typeof l.lat==='number'&&typeof l.lon==='number'&&Math.abs(l.lat)<=90&&Math.abs(l.lon)<=180;
+  return{
+    todo:{day:isDay(t.day)?t.day:dayKey(),done:ticks(t.done,TODO)},
+    did:{at:num(d.at,0,Date.now(),0),done:ticks(d.done,DID)},
+    sleep:{goal:num(s.goal,5,12,8),nights},
+    commute:{loc:okLoc?{name:String(l.name||'Custom').slice(0,40),lat:l.lat,lon:l.lon}:PLACES.Wassenberg,ride:Math.round(num(c.ride,5,120,20)),
+      slots:SLOTS.map(z=>{const q=o((Array.isArray(c.slots)?c.slots:[]).find(x=>x&&x.id===z.id));
+        return{id:z.id,time:isTime(q.time)?q.time:z.time,days:Array.isArray(q.days)?[...new Set(q.days.filter(n=>Number.isInteger(n)&&n>=0&&n<7))]:z.days}})},
+    hangman:{used:(Array.isArray(h.used)?h.used:[]).filter(w=>typeof w==='string'&&/^[a-z]{3,14}$/.test(w)),win:int(h.win),loss:int(h.loss),
+      cur:typeof hc.w==='string'&&/^[a-z]{3,14}$/.test(hc.w)?{w:hc.w,c:String(hc.c||'').slice(0,20),g:(Array.isArray(hc.g)?hc.g:[]).filter(x=>/^[a-z]$/.test(x))}:null},
+    ttt:{w:int(g.w),d:int(g.d),l:int(g.l),level:['easy','normal','hard'].includes(g.level)?g.level:'normal',log:(Array.isArray(g.log)?g.log:[]).filter(x=>/^[0-8]{1,9}$/.test(x)).slice(-12)},
+    spinner:{best:int(o(r.spinner).best)},
+    tab:['today','sleep','play'].includes(r.tab)?r.tab:'today'
+  };
+}
+let S,storageOK=true;
+function load(){try{S=sanitize(JSON.parse(localStorage.getItem(KEY)))}catch{S=sanitize(null)}}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(S));storageOK=true}catch{storageOK=false}}
+load();save();
+let toastT;
+function toast(msg,undo){const t=$('#toast');t.textContent=msg;t.style.paddingRight='';
+  if(undo){const b=document.createElement('button');b.className='btn quiet';b.style.cssText='margin:0;color:var(--ice)';b.textContent='Undo';b.onclick=()=>{t.hidden=true;undo()};t.append(b)}else t.style.paddingRight='16px';
+  t.hidden=false;clearTimeout(toastT);toastT=setTimeout(()=>t.hidden=true,undo?7000:3000)}
+function undoable(msg,fn){const old=JSON.stringify(S);fn();save();renderAll();toast(msg,()=>{S=sanitize(JSON.parse(old));save();renderAll()})}
+function summary(){
+  tick();const k=dayKey(),td=Object.keys(S.todo.done).length,dd=Object.keys(S.did.done).length,n=scored(S.sleep,k),w=weekRecap(S.sleep,k);
+  return{day:k,todo:{done:td,total:4,label:td===4?'All done':td+'/4 done'},did:{done:dd,total:4,label:dd+'/4 checked'},
+    sleep:{grade:n?n.grade:null,score:n?n.score:null,hours:n?n.h:null,weekGrade:w.grade||null,weekAvgHours:w.count?+w.avgH.toFixed(2):null,weekVerdict:w.verdict||'No nights logged yet.'},
+    commute:{place:S.commute.loc.name,lat:S.commute.loc.lat,lon:S.commute.loc.lon,slots:S.commute.slots}};
+}
+const exportJSON=()=>JSON.stringify({app:'glassdeck',v:1,exportedAt:new Date().toISOString(),state:S,summary:summary()},null,2);
+async function copy(text,ok){
+  try{await navigator.clipboard.writeText(text);toast(ok);return}catch{}
+  const host=$('dialog[open]')||document.body,a=document.createElement('textarea');a.value=text;a.style.cssText='position:fixed;opacity:0;top:0';host.append(a);a.select();
+  let done=false;try{done=document.execCommand('copy')}catch{}a.remove();toast(done?ok:'Copying is blocked here');
+}
+
+/* ───────────── 3. WIDGETS ───────────── */
+/* Checklists */
+const CLEAR_AFTER=2*36e5;
+function tick(){ // daily rollover for to-dos, timed clear for the departure list
+  let c=false;if(S.todo.day!==dayKey()){S.todo={day:dayKey(),done:{}};c=true}
+  if(Object.keys(S.did.done).length&&Date.now()-S.did.at>CLEAR_AFTER){S.did={at:0,done:{}};c=true}
+  if(c)save();return c;
+}
+function buildList(el,list,slice,after){
+  el.innerHTML=list.map(([k,l])=>`<button class="item" role="checkbox" data-k="${k}"><span class="box"><svg viewBox="0 0 18 18"><path d="M3 9.5l4 4 8-9"/></svg></span>${l}</button>`).join('');
+  el.onclick=e=>{const b=e.target.closest('.item');if(!b)return;tick();const d=S[slice].done,k=b.dataset.k;d[k]?delete d[k]:d[k]=true;if(slice==='did')S.did.at=Date.now();save();after()};
+}
+const paint=(el,done)=>el.querySelectorAll('.item').forEach(b=>b.setAttribute('aria-checked',!!done[b.dataset.k]));
+function renderTodo(){const n=Object.keys(S.todo.done).length;paint($('#todoItems'),S.todo.done);
+  $('#todoCount').textContent=n===4?'All done':n+'/4';$('#todoCount').className=n===4?'go':'soft num';
+  $('#todoBar').style.transform=`scaleX(${n/4})`;$('#todoMsg').textContent=n===4?'Nothing left for today.':'Starts fresh at midnight';$('#todoReset').disabled=!n}
+function renderDid(){const n=Object.keys(S.did.done).length;paint($('#didItems'),S.did.done);
+  $('#didCount').textContent=n+'/4 checked';$('#didPips').innerHTML=DID.map((_,i)=>`<i class="${i<n?'on':''}"></i>`).join('');
+  $('#didMsg').textContent=n===4?'Good to go.':n?'Clears 2 h after your last tick':'Check before you leave';$('#didMsg').className='small '+(n===4?'go':'soft');$('#didReset').disabled=!n}
+buildList($('#todoItems'),TODO,'todo',renderTodo);buildList($('#didItems'),DID,'did',renderDid);
+$('#todoReset').onclick=()=>undoable('To-dos reset',()=>S.todo.done={});
+$('#didReset').onclick=()=>undoable('Checklist cleared',()=>S.did={at:0,done:{}});
+
+/* Commute weather */
+let fc=null,fcErr=false,fcBusy=false,pick=null,fcReq=0;
+const locId=()=>S.commute.loc.lat.toFixed(3)+','+S.commute.loc.lon.toFixed(3);
+function parseForecast(j){
+  const T=s=>+new Date(s),m=j.minutely_15,h=j.hourly;
+  return{q:m.time.map((t,i)=>({t:T(t),mm:m.precipitation[i]??0})),
+    h:h.time.map((t,i)=>({t:T(t),prob:h.precipitation_probability[i]??0,temp:h.temperature_2m[i],gust:h.wind_gusts_10m[i]??0,code:h.weather_code[i]??0})).filter(x=>x.temp!=null)};
+}
+async function getWeather(force){
+  const id=locId();
+  if(!fc||fc.id!==id){fc=null;try{const c=JSON.parse(localStorage.getItem(WX));if(c&&c.id===id)fc={id,at:c.at,...parseForecast(c.raw)}}catch{}}
+  if(!force&&fc&&Date.now()-fc.at<30*6e4){renderRide();return}
+  const req=++fcReq;fcBusy=true;fcErr=false;renderRide();
+  const p=new URLSearchParams({latitude:S.commute.loc.lat,longitude:S.commute.loc.lon,minutely_15:'precipitation',hourly:'precipitation_probability,temperature_2m,wind_gusts_10m,weather_code',timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||'Europe/Berlin',forecast_days:'8'});
+  const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),12000);
+  try{const r=await fetch('https://api.open-meteo.com/v1/forecast?'+p,{signal:ctl.signal});if(!r.ok)throw 0;const raw=await r.json();if(req!==fcReq)return;
+    fc={id,at:Date.now(),...parseForecast(raw)};try{localStorage.setItem(WX,JSON.stringify({id,at:fc.at,raw}))}catch{}
+  }catch{if(req===fcReq)fcErr=true}finally{clearTimeout(to);if(req===fcReq){fcBusy=false;renderRide()}}
+}
+function renderRide(){
+  $('#openCommute').textContent=S.commute.loc.name;$('#openCommute').setAttribute('aria-label','Commute settings, location '+S.commute.loc.name);
+  const now=Date.now(),el=$('#rideBody'),today=dayKey();
+  const rides=S.commute.slots.map(s=>({...s,next:nextRide(s,now,S.commute.ride)}));
+  const live=rides.filter(r=>r.next).sort((a,b)=>a.next.at-b.next.at);
+  const sel=live.find(r=>r.id===pick)||live[0];
+  const dayName=k=>k===today?'Today':k===addDays(today,1)?'Tomorrow':fmtDay(k);
+  let html='<div class="slots">'+rides.map(r=>{
+    const[en,de]=SLOT_NAMES[r.id],v=fc&&r.next&&rideVerdict(fc,r.next.at,S.commute.ride);
+    return`<button class="slot" data-s="${r.id}" aria-pressed="${!!sel&&sel.id===r.id}"><span class="small">${en}</span><b class="num">${r.time}</b><span class="tiny soft">${r.next?dayName(r.next.key):'No days set'}</span>`+
+      (v?`<span class="v ${v.tone}">${v.head}</span><span class="rec">${v.rec}</span><span class="tiny soft" lang="de">${v.de}</span><span class="tiny soft num meta">${v.mm<.05?'0':v.mm.toFixed(1)} mm, ${v.prob}% chance<br>${Math.round(v.temp)}°, gusts ${Math.round(v.gust)} km/h${v.why?`<br><span class="warn">${v.why}</span>`:''}</span>`
+        :`<span class="v soft">${!r.next?'Off':fcBusy?'Checking…':'No forecast'}</span>`)+'</button>'}).join('')+'</div>';
+  if(fc&&sel){
+    const k=sel.next.key,a=+keyDate(k)+5*36e5,b=+keyDate(k)+23*36e5,X=t=>(t-a)/(b-a)*360;
+    const bars=fc.q.filter(x=>x.t>a&&x.t<=b&&x.mm>0).map(x=>{const h=clamp(Math.sqrt(x.mm*4/6)*46,4,46);return`<rect x="${X(x.t-9e5).toFixed(1)}" y="${54-h}" width="4.2" height="${h}" rx="1.5" fill="#8fc4ff"/>`}).join('');
+    const marks=rides.filter(r=>r.next&&r.next.key===k).map(r=>`<line x1="${X(r.next.at)}" x2="${X(r.next.at)}" y1="0" y2="54" stroke="${r.id===sel.id?'#eef4f4':'rgba(238,244,244,.4)'}" stroke-width="2" stroke-linecap="round"/>`).join('');
+    const nowMark=k===today&&now>a&&now<b?`<circle cx="${X(now)}" cy="54" r="3.5" fill="#b9ebe6"/>`:'';
+    const ws=rainWindows(fc,k,now),covered=fc.q.at(-1).t>=b;
+    const list=ws.map(w=>`<b class="num">${clock((w.a-+keyDate(k))/6e4)}–${clock((w.b-+keyDate(k))/6e4)}</b> <span class="soft num">${w.mm.toFixed(1)} mm</span>`);
+    html+=`<div class="strip"><svg viewBox="0 0 360 58" preserveAspectRatio="none" role="img" aria-label="Rain from 05:00 to 23:00"><line x1="0" x2="360" y1="54" y2="54" stroke="rgba(255,255,255,.2)"/>${bars}${marks}${nowMark}</svg><div class="ticks num"><span>05</span><span>11</span><span>17</span><span>23</span></div></div>
+    <p class="windows">${dayName(k)}: ${ws.length?'rain expected<br>'+list.slice(0,4).join('<br>')+(ws.length>4?`<br><span class="soft">and ${ws.length-4} more</span>`:''):covered?(k===today?'no more rain expected':'no rain expected'):'forecast not complete yet'}</p>`;
+  }
+  const old=fc&&now-fc.at>90*6e4;
+  if(fcErr)html+=`<p class="small warn" style="margin-top:12px">${fc?'Can’t update right now. This forecast is from '+new Date(fc.at).toLocaleString('en-GB',{weekday:'short',hour:'2-digit',minute:'2-digit'})+'.':'Can’t reach Open-Meteo. Open this file in your browser with internet access.'}</p>`;
+  html+=`<div class="row foot"><span class="tiny soft num">${fcBusy?'Updating…':fc?`Open-Meteo, ${old?'from ':'updated '}${clock(new Date(fc.at).getHours()*60+new Date(fc.at).getMinutes())}`:''}</span><button class="btn quiet" data-refresh ${fcBusy?'disabled':''}>Refresh</button></div>`;
+  el.innerHTML=html;
+}
+$('#rideBody').onclick=e=>{const s=e.target.closest('.slot');if(s){pick=s.dataset.s;renderRide();$(`.slot[data-s=${pick}]`).focus({preventScroll:true})}else if(e.target.closest('[data-refresh]'))getWeather(true)};
+function renderRideForm(){
+  $$('#locSeg button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.loc===S.commute.loc.name||(b.dataset.loc==='gps'&&S.commute.loc.name==='My location')));
+  $('#locMsg').textContent=`${S.commute.loc.name} (${S.commute.loc.lat.toFixed(3)}, ${S.commute.loc.lon.toFixed(3)})`;$('#rideMin').value=S.commute.ride;
+  $('#slotForm').innerHTML=S.commute.slots.map(s=>`<div class="form" style="margin:0;gap:8px"><label class="field">${SLOT_NAMES[s.id][0]}<input type="time" data-time="${s.id}" value="${s.time}"></label><div class="days" data-days="${s.id}">${[1,2,3,4,5,6,0].map(d=>`<button data-d="${d}" aria-pressed="${s.days.includes(d)}">${['Su','Mo','Tu','We','Th','Fr','Sa'][d]}</button>`).join('')}</div></div>`).join('');
+}
+function setLoc(l){S.commute.loc=l;save();renderRideForm();getWeather()}
+const locMsg=t=>$('#locMsg').textContent=t;
+$('#openCommute').onclick=()=>{renderRideForm();$('#dRide').showModal()};
+$('#locSeg').onclick=e=>{const l=e.target.dataset.loc;if(!l)return;if(l!=='gps')return setLoc({...PLACES[l]});
+  if(!navigator.geolocation)return locMsg('GPS isn’t available here. Pick a town instead.');locMsg('Finding you…');
+  navigator.geolocation.getCurrentPosition(p=>setLoc({name:'My location',lat:+p.coords.latitude.toFixed(3),lon:+p.coords.longitude.toFixed(3)}),()=>locMsg('Couldn’t get your position. Still using '+S.commute.loc.name+'.'),{timeout:10000,maximumAge:6e5})};
+$('#locForm').onsubmit=async e=>{e.preventDefault();const q=$('#locQ').value.trim();if(!q)return;
+  const m=q.match(/^(-?\d+(?:\.\d+)?)\s*[,; ]\s*(-?\d+(?:\.\d+)?)$/);
+  if(m){const lat=+m[1],lon=+m[2];if(Math.abs(lat)>90||Math.abs(lon)>180)return locMsg('Those coordinates are out of range.');$('#locQ').value='';return setLoc({name:'Custom',lat,lon})}
+  locMsg('Searching…');
+  try{const r=await(await fetch('https://geocoding-api.open-meteo.com/v1/search?'+new URLSearchParams({name:q,count:'1',language:'en'}))).json();const x=r.results&&r.results[0];
+    if(!x)return locMsg('No place found for “'+q+'”.');$('#locQ').value='';setLoc({name:x.name.slice(0,40),lat:x.latitude,lon:x.longitude})}
+  catch{locMsg('Search needs internet. You can type coordinates instead.')}};
+$('#slotForm').onclick=e=>{const d=e.target.dataset.d;if(d==null)return;const s=S.commute.slots.find(x=>x.id===e.target.parentNode.dataset.days),n=+d;
+  s.days=s.days.includes(n)?s.days.filter(x=>x!==n):[...s.days,n];e.target.setAttribute('aria-pressed',s.days.includes(n));save();renderRide()};
+$('#slotForm').onchange=e=>{const id=e.target.dataset.time;if(id&&isTime(e.target.value)){S.commute.slots.find(x=>x.id===id).time=e.target.value;save();renderRide()}};
+$('#rideMin').onchange=e=>{S.commute.ride=Math.round(clamp(+e.target.value||20,5,120));e.target.value=S.commute.ride;save();renderRide()};
+
+/* Sleep */
+let week=0;
+function renderSleep(){
+  const k=dayKey(),n=scored(S.sleep,k);$('#sleepDate').textContent=fmtDay(k);
+  $('#logNight').textContent=n?'Edit last night':'Log last night';
+  $('#sleepBody').innerHTML=n?`<div class="score"><span class="grade ${gradeTone(n.grade)}">${n.grade}</span><div><div class="big num">${n.score}<span class="soft" style="font-size:16px;letter-spacing:0"> / 100</span></div><div class="soft num">${dur(n.h)}, ${n.from}–${n.to}</div></div></div><ul class="why">${n.reasons.map(r=>`<li>${r}</li>`).join('')}</ul>`
+    :'<p class="soft">Enter your times and you get a score with the reasons behind it.</p>';
+  const end=addDays(k,-7*week),w=weekRecap(S.sleep,end),has=Object.keys(S.sleep.nights);
+  $('#weekLabel').textContent=fmtDay(w.keys[0],{day:'numeric',month:'short'})+' – '+fmtDay(end,{day:'numeric',month:'short'});
+  $('#weekNext').disabled=!week;$('#weekPrev').disabled=!has.some(x=>x<w.keys[0]);
+  const top=Math.max(S.sleep.goal,...w.all.filter(Boolean).map(x=>x.h));
+  let h='<div class="week">'+w.all.map((x,i)=>{const d=fmtDay(w.keys[i],{weekday:'short'});
+    return`<button class="night" data-n="${w.keys[i]}" aria-label="${fmtDay(w.keys[i])}: ${x?dur(x.h)+', grade '+x.grade:'not logged, tap to add'}"><span class="g ${x?gradeTone(x.grade):''}">${x?x.grade:''}</span><i style="height:${x?Math.round(x.h/top*88):4}px${x?`;background:var(--${gradeTone(x.grade)})`:''}"></i><span class="soft num">${x?x.h.toFixed(1):'–'}</span><span class="soft">${d.slice(0,2)}</span></button>`}).join('')+'</div>';
+  if(!w.count)h+='<p class="soft">No nights in this week. Tap a day to add one.</p>';
+  else{
+    const steady=w.vary==null?'Needs 2 nights':(w.vary<=20?'Steady':w.vary<=45?'Fairly steady':'Irregular')+', ±'+w.vary+' min';
+    const tr=!w.trend?'Trend needs 4 nights':Math.abs(w.trend.d)<5?'About the same '+w.trend.vs.replace('than','as'):Math.abs(w.trend.d)+' min '+(w.trend.d<0?'earlier ':'later ')+w.trend.vs;
+    const nt=x=>`${fmtDay(x.key,{weekday:'short'})}, ${x.grade} (${x.score})`;
+    h+=`<dl class="facts num"><div><dt>Average sleep</dt><dd>${dur(w.avgH)}</dd></div><div><dt>Consistency</dt><dd>${steady}</dd></div><div><dt>Phone away at</dt><dd>${clock(w.phone)}<br><span class="small ${w.trend&&w.trend.d<=-5?'go':w.trend&&w.trend.d>=5?'warn':'soft'}" style="font-weight:500">${tr}</span></dd></div>`+
+      (w.count>1?`<div><dt>Best night</dt><dd>${nt(w.best)}</dd></div><div><dt>Worst night</dt><dd>${nt(w.worst)}</dd></div>`:'')+`</dl><p class="verdict"><b class="${gradeTone(w.grade)}">${w.grade}</b>&ensp;${w.verdict}${w.count<4?` <span class="soft">Based on ${w.count} night${w.count>1?'s':''}.</span>`:''}</p>`;
+  }
+  $('#recapBody').innerHTML=h;
+}
+let hManual=false;
+const readNight=()=>({h:parseFloat($('#fH').value),from:$('#fFrom').value,to:$('#fTo').value,solid:$('#fSolid').getAttribute('aria-checked')==='true',phone:$('#fPhone').value});
+function checkNight(n){
+  const k=$('#fDate').value;
+  if(!isDay(k))return'Pick a date.';if(k>dayKey())return'That date is in the future.';
+  if(!isTime(n.from)||!isTime(n.to))return'Enter both sleep times.';
+  if(!(n.h>0&&n.h<=20))return'Enter how many hours you slept.';
+  if(n.h>span(n.from,n.to)+.02)return`That’s more than the ${dur(span(n.from,n.to))} between your times.`;
+  if(!isTime(n.phone))return'Add your last phone time.';return'';
+}
+function preview(){
+  const n=readNight();$('#fHLabel').textContent='Hours slept'+(hManual?'':' (from your times, subtract time awake)');
+  const e=checkNight(n),p=$('#fPreview');if(e){p.className='small soft';p.textContent=e;return}
+  const goal=clamp(parseFloat($('#fGoal').value)||8,5,12),k=$('#fDate').value,s=scored({goal,nights:{...S.sleep.nights,[k]:n}},k);
+  p.className='small '+gradeTone(s.grade);p.textContent=`${s.grade}, ${s.score} points. ${s.reasons[0]}.`;
+}
+function fillNight(k){
+  const n=S.sleep.nights[k],last=S.sleep.nights[Object.keys(S.sleep.nights).sort().at(-1)];
+  $('#fDate').value=k;$('#fDate').max=dayKey();$('#fFrom').value=(n||last||{from:'23:00'}).from;$('#fTo').value=(n||last||{to:'07:00'}).to;
+  $('#fH').value=n?n.h:+span($('#fFrom').value,$('#fTo').value).toFixed(2);hManual=!!n&&Math.abs(n.h-span(n.from,n.to))>.02;
+  $('#fSolid').setAttribute('aria-checked',n?n.solid:true);$('#fPhone').value=n?n.phone:'';$('#fGoal').value=S.sleep.goal;$('#fDelete').hidden=!n;preview();
+}
+const openNight=k=>{fillNight(k);$('#dSleep').showModal()};
+$('#logNight').onclick=()=>openNight(dayKey());
+$('#recapBody').onclick=e=>{const b=e.target.closest('.night');if(b)openNight(b.dataset.n)};
+$('#weekPrev').onclick=()=>{week++;renderSleep()};$('#weekNext').onclick=()=>{week--;renderSleep()};
+$('#fSolid').onclick=e=>{const b=e.currentTarget;b.setAttribute('aria-checked',b.getAttribute('aria-checked')!=='true');preview()};
+$('#sleepForm').oninput=e=>{const id=e.target.id;
+  if(id==='fDate'){if(S.sleep.nights[e.target.value])fillNight(e.target.value);else $('#fDelete').hidden=true}
+  if(id==='fH')hManual=e.target.value!=='';
+  if((id==='fFrom'||id==='fTo')&&!hManual&&isTime($('#fFrom').value)&&isTime($('#fTo').value))$('#fH').value=+span($('#fFrom').value,$('#fTo').value).toFixed(2);
+  preview()};
+$('#sleepForm').onsubmit=e=>{e.preventDefault();const n=readNight(),err=checkNight(n);if(err){$('#fPreview').className='err';$('#fPreview').textContent=err;return}
+  S.sleep.nights[$('#fDate').value]=n;S.sleep.goal=clamp(parseFloat($('#fGoal').value)||8,5,12);save();$('#dSleep').close();renderSleep();toast('Night saved')};
+$('#fDelete').onclick=()=>{$('#dSleep').close();undoable('Night deleted',()=>delete S.sleep.nights[$('#fDate').value])};
+
+/* Hangman */
+const BANK=Object.entries({
+Animal:'badger beaver buffalo camel cheetah cobra cougar coyote dolphin donkey falcon ferret flamingo gazelle gecko giraffe gorilla hamster hedgehog heron hippo iguana jackal jaguar kangaroo kingfisher koala lemur leopard lizard lobster meerkat mongoose octopus ostrich otter panther parrot peacock pelican penguin platypus porcupine raccoon reindeer rhino salmon scorpion seahorse sparrow squirrel stingray tortoise toucan turtle vulture walrus weasel wolverine woodpecker',
+Food:'almond apricot avocado bagel basil biscuit blueberry broccoli burrito caramel cashew cheddar chestnut cinnamon coconut croissant cucumber dumpling falafel garlic ginger granola hazelnut honey lasagna lemonade lentils mango meatball mozzarella muffin mushroom mustard noodles nutmeg omelette oregano pancake papaya peanut pepper pineapple pistachio popcorn pretzel pumpkin radish raspberry risotto rosemary spaghetti spinach strawberry sushi tomato vanilla waffle walnut yogurt zucchini',
+Nature:'avalanche blizzard boulder canyon cavern cliff cloudburst crater current desert drizzle eruption evergreen fjord geyser glacier horizon hurricane iceberg island jungle lagoon landslide lightning meadow monsoon moss mountain oasis ocean orchid pebble plateau prairie rainbow rainforest ravine river sandstorm savanna seashore sunrise swamp thunder tornado tundra twilight valley volcano waterfall whirlpool wildfire willow',
+Space:'asteroid astronaut aurora comet constellation cosmos eclipse equinox galaxy gravity jupiter launchpad lunar mercury meteor milky moonlight nebula neptune orbit planet pulsar quasar rocket satellite saturn shuttle solstice spacesuit starlight stellar supernova telescope universe uranus velocity',
+Tech:'algorithm antenna backup battery bluetooth browser bytecode camera charger circuit compiler console database debugger desktop display download emulator encoder firewall firmware hardware headphones joystick keyboard kernel laptop malware microchip modem monitor network password pixel printer processor protocol router scanner sensor server software speaker terminal thermostat touchscreen transistor turbine username webcam widget wireless',
+Ride:'axle bicycle brakes carburetor chain clutch dashboard derailleur engine exhaust freewheel gearbox handlebar headlight helmet highway kickstand mirror motorway mudguard odometer pannier pedals pothole puncture reflector roundabout saddle scooter shortcut sidewalk spokes sprocket suspension throttle tire traffic tunnel wheelie windshield',
+Sport:'archery athlete badminton balance baseball basketball bowling boxing champion coach cricket curling cyclist deadlift defender dribble fencing finals football footwork goalkeeper gymnast handball hockey hurdle javelin judo jogging kayak lacrosse marathon medal offside overtime paddle penalty pushup racket referee rowing rugby skateboard skiing snowboard sprint squat stadium surfing swimming tackle teamwork tennis tournament training trophy volleyball warmup workout wrestling',
+Object:'anchor backpack balloon binoculars blanket bookshelf bottle bucket calendar candle compass curtain cushion doorbell drawer envelope flashlight fountain hammock hourglass kettle ladder lantern lighthouse magnet mattress microscope notebook padlock paintbrush pillow pyramid quilt scissors screwdriver suitcase teapot toolbox toothbrush treasure umbrella vacuum wardrobe whistle windmill zipper',
+Music:'accordion acoustic bagpipes ballad bassline cello chorus clarinet composer concert conductor drummer festival flute guitar harmonica harmony headliner jukebox keyboardist marimba melody metronome microphone orchestra percussion pianist playlist rehearsal rhythm saxophone soprano soundtrack symphony synthesizer tambourine tempo trombone trumpet ukulele vinyl violin vocalist xylophone'
+}).flatMap(([c,w])=>w.split(' ').map(x=>[x,c]));
+const LIVES=7,K=['qwertyuiop','asdfghjkl','zxcvbnm'];
+$('#kb').innerHTML=K.map(r=>'<div>'+[...r].map(c=>`<button class="key" data-c="${c}" aria-label="${c.toUpperCase()}">${c.toUpperCase()}</button>`).join('')+'</div>').join('');
+const misses=c=>c.g.filter(x=>!c.w.includes(x)).length, solved=c=>[...c.w].every(x=>c.g.includes(x));
+const hmOver=c=>solved(c)?'win':misses(c)>=LIVES?'loss':'';
+function newWord(){ // a word returns only once the whole bank has been played
+  const h=S.hangman;let used=new Set(h.used),pool=BANK.filter(([w])=>!used.has(w));
+  if(!pool.length){h.used=h.used.slice(-60);used=new Set(h.used);pool=BANK.filter(([w])=>!used.has(w))}
+  const[w,c]=pool[rand(pool.length)];h.used.push(w);h.cur={w,c,g:[]};save();renderHM();
+}
+function guess(ch){const h=S.hangman,c=h.cur;if(hmOver(c)||c.g.includes(ch))return;c.g.push(ch);const o=hmOver(c);if(o)h[o]++;save();renderHM()}
+function renderHM(){
+  const h=S.hangman,c=h.cur,m=misses(c),o=hmOver(c);
+  $('#hmTally').textContent=`${h.win} won, ${h.loss} lost`;$('#hmInfo').textContent=`${c.c}, ${m}/${LIVES} misses`;
+  $('#hmWord').innerHTML=[...c.w].map(x=>{const k=c.g.includes(x);return`<span class="${!k&&o?'lost':''}">${k||o?x.toUpperCase():''}</span>`}).join('');
+  $$('#kb .key').forEach(b=>{const g=c.g.includes(b.dataset.c);b.disabled=g||!!o;b.className='key'+(g?c.w.includes(b.dataset.c)?' hit':' miss':'')});
+  const col=o==='loss'?'#ff9384':o==='win'?'#8fe6b4':'#eef4f4';
+  $('#wheel').innerHTML=`<circle cx="50" cy="50" r="44" fill="rgba(255,255,255,.05)" stroke="${col}" stroke-width="5"/>`+[...Array(LIVES)].map((_,i)=>{const a=i/LIVES*2*Math.PI-Math.PI/2,x=Math.cos(a),y=Math.sin(a),dead=i<m,r=dead?17:41;return`<line x1="${50+9*x}" y1="${50+9*y}" x2="${50+r*x}" y2="${50+r*y}" stroke="${dead?'#ff9384':col}" stroke-width="3" stroke-linecap="round"/>`}).join('')+`<circle cx="50" cy="50" r="8" fill="${col}"/>`;
+  $('#kb').hidden=!!o;$('#hmEnd').hidden=!o;
+  if(o)$('#hmEnd').innerHTML=`<p class="${o==='win'?'go':'stop'}" style="font-size:20px;font-weight:700">${o==='win'?(m?'Got it.':'Flawless.'):'Out of spokes.'}</p><button class="btn main wide" id="hmNext">Next word</button>`;
+}
+$('#kb').onclick=e=>{const c=e.target.dataset.c;if(c)guess(c)};
+$('#hmEnd').onclick=e=>{if(e.target.id==='hmNext')newWord()};
+addEventListener('keydown',e=>{if(S.tab!=='play'||$('dialog[open]')||e.ctrlKey||e.metaKey||e.altKey)return;if(/^[a-z]$/i.test(e.key))guess(e.key.toLowerCase())});
+
+/* Tic-tac-toe */
+let B,moves,turn,tttDone,aiT;
+$('#board').innerHTML=[...Array(9)].map((_,i)=>`<button class="cell" data-i="${i}"></button>`).join('');
+const MARK={X:'<svg viewBox="0 0 60 60" stroke="#b9ebe6"><path d="M10 10L50 50M50 10L10 50"/></svg>',O:'<svg viewBox="0 0 60 60" stroke="#f6c577"><circle cx="30" cy="30" r="21"/></svg>'};
+function tttNew(){clearTimeout(aiT);B=Array(9).fill('');moves='';tttDone='';turn=rand(2)?'X':'O';renderT();if(turn==='O')aiSoon()}
+function aiSoon(){aiT=setTimeout(()=>place(aiMove(B,S.ttt.level,moves,S.ttt.log),'O'),380+rand(420))}
+function place(i,m){B[i]=m;moves+=i;const w=winLine(B);
+  if(w||!free(B).length){tttDone=w?m:'D';S.ttt[tttDone==='X'?'w':tttDone==='O'?'l':'d']++;S.ttt.log=[...S.ttt.log,moves].slice(-12);save()}
+  else{turn=m==='X'?'O':'X';if(turn==='O')aiSoon()}renderT()}
+function renderT(){
+  const w=winLine(B)||[];$$('#board .cell').forEach((c,i)=>{if(c.dataset.m!==B[i]){c.dataset.m=B[i];c.innerHTML=MARK[B[i]]||''}c.classList.toggle('win',w.includes(i));
+    c.setAttribute('aria-label',`Row ${Math.floor(i/3)+1}, column ${i%3+1}: ${B[i]==='X'?'you':B[i]==='O'?'AI':'empty'}`)});
+  const m=$('#tttMsg');m.textContent=tttDone?{X:'You win.',O:'The AI wins.',D:'Draw.'}[tttDone]:turn==='X'?(moves?'Your turn':'You start'):(moves?'AI is thinking…':'AI starts…');m.className=tttDone==='X'?'go':tttDone==='O'?'stop':'soft';
+  $('#tttNew').classList.toggle('main',!!tttDone);
+  $('#tttTally').innerHTML=[['You','w'],['Draws','d'],['AI','l']].map(([n,k])=>`<div><b>${S.ttt[k]}</b><span class="soft small">${n}</span></div>`).join('');
+  $$('#tttLevel button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.l===S.ttt.level));
+}
+$('#board').onclick=e=>{const c=e.target.closest('.cell');if(!c||tttDone||turn!=='X')return;const i=+c.dataset.i;if(!B[i])place(i,'X')};
+$('#tttNew').onclick=tttNew;$('#tttLevel').onclick=e=>{const l=e.target.dataset.l;if(l&&l!==S.ttt.level){S.ttt.level=l;save();tttNew()}};
+$('#tttReset').onclick=()=>undoable('Score reset',()=>Object.assign(S.ttt,{w:0,d:0,l:0}));
+
+/* Canvas helpers: loops run only while the card is on screen */
+const calm=matchMedia('(prefers-reduced-motion:reduce)');
+function loop(cv,frame){let on=false,id=0,last=0;
+  const go=t=>{id=0;const dt=Math.min(.05,(t-last)/1000||.016);last=t;if(frame(dt)!==false&&on&&!document.hidden)id=requestAnimationFrame(go)};
+  const wake=()=>{if(!id&&on&&!document.hidden){last=performance.now();id=requestAnimationFrame(go)}};
+  new IntersectionObserver(e=>{on=e.at(-1).isIntersecting;wake()}).observe(cv);document.addEventListener('visibilitychange',wake);return wake}
+function fit(cv,cap){const d=Math.min(devicePixelRatio||1,cap),w=Math.round(cv.clientWidth*d),h=Math.round(cv.clientHeight*d);if(w&&(cv.width!==w||cv.height!==h)){cv.width=w;cv.height=h;return true}return false}
+
+/* Fidget spinner: viscous drag plus dry friction, so it coasts and then stops */
+const spin=(()=>{
+  const cv=$('#spinC'),g=cv.getContext('2d'),MAX=250;let a=.3,w=0,drag=null,sprite,R=0,shown=-1,peak=0;
+  function build(){R=cv.height*.46;const s=Math.ceil(R*2.1);sprite=document.createElement('canvas');sprite.width=sprite.height=s;const c=sprite.getContext('2d');c.translate(s/2,s/2);
+    c.beginPath();for(let i=0;i<=180;i++){const t=i/180*2*Math.PI,k=Math.cos(3*t),r=R*(.665+.3*k+.035*Math.cos(6*t));c.lineTo(Math.cos(t)*r,Math.sin(t)*r)}c.closePath();
+    const f=c.createRadialGradient(0,0,R*.1,0,0,R);f.addColorStop(0,'rgba(255,255,255,.34)');f.addColorStop(.6,'rgba(190,225,225,.16)');f.addColorStop(1,'rgba(255,255,255,.3)');c.fillStyle=f;c.fill();c.lineWidth=R*.018;c.strokeStyle='rgba(255,255,255,.75)';c.stroke();
+    ['#b9ebe6','#f6c577','#ff9384'].forEach((col,i)=>{const t=i*2*Math.PI/3,x=Math.cos(t)*R*.68,y=Math.sin(t)*R*.68;
+      c.beginPath();c.arc(x,y,R*.2,0,7);c.fillStyle='rgba(6,12,14,.6)';c.fill();c.lineWidth=R*.055;c.strokeStyle=col;c.stroke();c.beginPath();c.arc(x,y,R*.085,0,7);c.fillStyle=col;c.fill()})}
+  function frame(dt){
+    if(fit(cv,2)||!sprite)build();
+    if(drag){if(performance.now()-drag.t>90)drag.v*=.8}
+    else{a+=w*dt;const s=Math.sign(w);w-=(w*.13+s*.55)*dt;if(Math.sign(w)!==s)w=0}
+    const W=cv.width,H=cv.height;g.clearRect(0,0,W,H);g.save();g.translate(W/2,H/2);
+    const arc=Math.min(Math.abs(w)*dt*1.3,2*Math.PI/3),n=drag?1:clamp(Math.ceil(arc/.07),1,24);
+    for(let i=0;i<n;i++){g.save();g.rotate(a-Math.sign(w)*arc*i/n);g.globalAlpha=n===1?1:Math.min(1,2.2/n);g.drawImage(sprite,-sprite.width/2,-sprite.height/2);g.restore()}
+    g.globalAlpha=1;g.beginPath();g.arc(0,0,R*.21,0,7);const f=g.createLinearGradient(0,-R*.2,0,R*.2);f.addColorStop(0,'#5a6a6e');f.addColorStop(1,'#1b2428');g.fillStyle=f;g.fill();g.lineWidth=R*.014;g.strokeStyle='rgba(255,255,255,.55)';g.stroke();g.restore();
+    const rpm=Math.round(Math.abs(drag?drag.v:w)*60/(2*Math.PI));if(rpm!==shown){shown=rpm;$('#rpm').textContent=rpm}
+    if(!drag&&rpm>peak)peak=rpm;if(!drag&&peak>S.spinner.best){S.spinner.best=peak;save();renderBest()}
+    return!!drag||w!==0}
+  const wake=loop(cv,frame),ang=e=>{const r=cv.getBoundingClientRect();return Math.atan2(e.clientY-r.top-r.height/2,e.clientX-r.left-r.width/2)};
+  cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);drag={id:e.pointerId,p:ang(e),t:performance.now(),t0:performance.now(),v:0,keep:w};wake()};
+  cv.onpointermove=e=>{if(!drag||e.pointerId!==drag.id)return;let p=ang(e),d=p-drag.p;if(d>Math.PI)d-=2*Math.PI;if(d<-Math.PI)d+=2*Math.PI;const t=performance.now(),dt=Math.max(.004,(t-drag.t)/1000);a+=d;drag.v=drag.v*.55+(d/dt)*.45;drag.p=p;drag.t=t};
+  const up=e=>{if(!drag||e.pointerId!==drag.id)return;const quick=performance.now()-drag.t0<350,v=performance.now()-drag.t>120?0:drag.v*2.4;w=clamp(v+(quick&&v*drag.keep>=0?drag.keep*(v?.9:.5):0),-MAX,MAX);if(Math.abs(w)<.4)w=0;drag=null;peak=0;wake()};
+  cv.onpointerup=cv.onpointercancel=up;
+  $('#flick').onclick=()=>{peak=0;w=clamp(w+(w<0?-1:1)*(35+rand(45)),-MAX,MAX);wake()};
+  addEventListener('resize',wake);return{wake};
+})();
+const renderBest=()=>$('#rpmBest').textContent=S.spinner.best?'Best '+S.spinner.best+' RPM':'Swipe to spin';
+
+/* Plasma orb: fragment shader, taps add ripples, optional 4-2-6 breathing pace */
+(()=>{
+  const cv=$('#orbC'),gl=cv.getContext('webgl',{premultipliedAlpha:true,antialias:false});let guide=false,t0=0,T=0,hue=.66,hueTo=.66,b=.5;const taps=[];
+  $('#breathe').onclick=e=>{guide=!guide;t0=T;e.target.textContent=guide?'Stop':'Breathe with it';e.target.setAttribute('aria-pressed',guide);$('#orbMsg').textContent=guide?'Breathe in':'Tap the orb'};
+  if(!gl){cv.hidden=true;$('#breathe').hidden=true;$('#orbMsg').textContent='This browser can’t draw the orb.';return}
+  const sh=(t,s)=>{const x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);return x};
+  const FS=`precision highp float;uniform vec2 r;uniform float t,b,hu;uniform vec4 tp[6];
+  float hs(vec3 p){p=fract(p*.3183+.1);p*=17.;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
+  float ns(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
+    return mix(mix(mix(hs(i),hs(i+vec3(1,0,0)),f.x),mix(hs(i+vec3(0,1,0)),hs(i+vec3(1,1,0)),f.x),f.y),mix(mix(hs(i+vec3(0,0,1)),hs(i+vec3(1,0,1)),f.x),mix(hs(i+vec3(0,1,1)),hs(i+vec3(1,1,1)),f.x),f.y),f.z);}
+  float fb(vec3 p){return ns(p)*.55+ns(p*2.03+3.1)*.28+ns(p*4.1+7.7)*.17;}
+  vec3 pal(float x){return .5+.5*cos(6.2832*(x+hu+vec3(.52,.36,.26)));}
+  void main(){vec2 p=(gl_FragCoord.xy*2.-r)/r.y;float R=.6+.2*b,rip=0.;
+    for(int i=0;i<6;i++){vec2 q=p-tp[i].xy;float l=length(q),w=exp(-pow((l-tp[i].z*1.1)*7.,2.))*exp(-tp[i].z*1.7)*tp[i].w;p+=q/(l+.001)*w*.13;rip+=w;}
+    float d=length(p),m=d/R;vec3 c=vec3(0.);float al=0.;
+    vec3 base=pal(.05),hot=pal(.42);
+    if(m<1.){vec3 n=vec3(p/R,sqrt(1.-m*m));float a=t*.12,cs=cos(a),sn=sin(a);vec3 q=n*1.7;q.xz=mat2(cs,-sn,sn,cs)*q.xz;
+      float w=fb(q+vec3(0.,t*.13,0.)),f=fb(q*1.5+w*2.4-vec3(t*.1));float v=pow(1.-abs(2.*f-1.),6.);
+      float fr=pow(1.-n.z,2.4);
+      c=base*(.1+1.1*w*w)+mix(base,hot,w)*v*(.75+rip*2.5)+vec3(1.)*pow(v,6.)*.3;
+      c+=mix(base,vec3(1.),.55)*fr*.6;c+=vec3(1.)*pow(max(0.,dot(n,normalize(vec3(-.45,.62,.65)))),42.)*.55;
+      c+=hot*rip*.35;al=clamp(.82+fr,0.,1.)*smoothstep(1.,.985,m);c*=smoothstep(1.,.985,m);}
+    float gw=exp(-max(0.,d-R)*5.5)*(.24+.14*b+rip*.4)*step(R*.985,d)*smoothstep(1.,.72,abs(p.y));c+=mix(base,hot,.3)*gw;al=max(al,gw*.6);
+    gl_FragColor=vec4(c,al);}`;
+  const P=gl.createProgram();gl.attachShader(P,sh(gl.VERTEX_SHADER,'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}'));gl.attachShader(P,sh(gl.FRAGMENT_SHADER,FS));gl.linkProgram(P);gl.useProgram(P);
+  gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);const al=gl.getAttribLocation(P,'a');gl.enableVertexAttribArray(al);gl.vertexAttribPointer(al,2,gl.FLOAT,false,0,0);
+  const U=n=>gl.getUniformLocation(P,n),u={r:U('r'),t:U('t'),b:U('b'),h:U('hu'),tp:U('tp')},ease=x=>x*x*(3-2*x);
+  loop(cv,dt=>{
+    fit(cv,1.5);gl.viewport(0,0,cv.width,cv.height);T+=dt*(calm.matches&&!guide?.25:1);hue+=(hueTo-hue)*Math.min(1,dt*2.5);
+    let to=.42+.12*Math.sin(T*.9);
+    if(guide){const c=(T-t0)%12;to=c<4?ease(c/4):c<6?1:1-ease((c-6)/6);const m=(c<4?'Breathe in ':c<6?'Hold ':'Breathe out ')+Math.ceil(c<4?4-c:c<6?6-c:12-c);if($('#orbMsg').textContent!==m)$('#orbMsg').textContent=m}
+    b+=(to-b)*Math.min(1,dt*6);const f=new Float32Array(24);taps.forEach((x,i)=>{x.a+=dt;f.set([x.x,x.y,x.a,1],i*4)});while(taps.length&&taps[0].a>3)taps.shift();
+    gl.uniform2f(u.r,cv.width,cv.height);gl.uniform1f(u.t,T);gl.uniform1f(u.b,b);gl.uniform1f(u.h,hue);gl.uniform4fv(u.tp,f);gl.drawArrays(gl.TRIANGLES,0,3)});
+  cv.onpointerdown=e=>{const r=cv.getBoundingClientRect(),k=r.height/2;taps.push({x:(e.clientX-r.left-r.width/2)/k,y:-(e.clientY-r.top-k)/k,a:0});if(taps.length>6)taps.shift();hueTo+=.09+rand01()*.08};
+})();
+
+/* ───────────── 4. SHELL: tabs, sheets, backup, clock ───────────── */
+function renderTab(){$$('.tabs button').forEach(b=>b.setAttribute('aria-selected',b.dataset.t===S.tab));['today','sleep','play'].forEach(t=>$('#p-'+t).hidden=t!==S.tab)}
+$('.tabs').onclick=e=>{const t=e.target.dataset.t;if(!t||t===S.tab)return;S.tab=t;save();renderTab();scrollTo(0,0)};
+$$('dialog').forEach(d=>d.addEventListener('click',e=>{if(e.target===d||e.target.closest('[data-close]'))d.close()}));
+$('#openBackup').onclick=()=>{save();const p=$('#saveState');p.textContent=storageOK?'Everything saves automatically in this browser. Export now and then: clearing browser data deletes it.':'This view can’t save anything. Open the file in a normal browser, or export before you leave.';p.className='small '+(storageOK?'soft':'warn');$('#imMsg').textContent='';$('#imText').value='';$('#dBackup').showModal()};
+$('#exFile').onclick=()=>{const a=document.createElement('a'),u=URL.createObjectURL(new Blob([exportJSON()],{type:'application/json'}));a.href=u;a.download='glassdeck.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),3e4);$('#imMsg').className='small soft';$('#imMsg').textContent='No download? Use Copy JSON instead.'};
+$('#exCopy').onclick=()=>copy(exportJSON(),'JSON copied');
+function importJSON(txt){const m=$('#imMsg');m.className='err';let j;try{j=JSON.parse(txt)}catch{m.textContent='That isn’t valid JSON. Nothing was changed.';return}
+  if(!j||j.app!=='glassdeck'||!j.state||typeof j.state!=='object'){m.textContent='That isn’t a Glass Deck backup. Nothing was changed.';return}
+  $('#dBackup').close();const tab=S.tab;undoable('Backup imported',()=>{S=sanitize(j.state);S.tab=tab;week=0});getWeather()}
+$('#imGo').onclick=()=>importJSON($('#imText').value);$('#imFileBtn').onclick=()=>$('#imFile').click();
+$('#imFile').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(f)importJSON(await f.text())};
+$('#scr').textContent=$('#scriptable').textContent.trim();$('#scrCopy').onclick=()=>copy($('#scr').textContent,'Script copied');
+
+function renderAll(){
+  $('#today').textContent=new Date().toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'short'});
+  renderTab();renderTodo();renderDid();renderRide();renderSleep();if(!S.hangman.cur)newWord();else renderHM();renderT();renderBest();
+}
+let shownDay=dayKey();
+function pulse(){const c=tick();if(c||shownDay!==dayKey()){shownDay=dayKey();renderAll()}else renderRide();if(!fcBusy&&(!fc||Date.now()-fc.at>30*6e4)&&!(fcErr&&Date.now()%3e5>3e4))getWeather()}
+setInterval(()=>{if(!document.hidden)pulse()},3e4);document.addEventListener('visibilitychange',()=>{if(!document.hidden)pulse()});
+addEventListener('storage',e=>{if(e.key===KEY){const t=S.tab;load();S.tab=t;renderAll()}});
+tick();tttNew();renderAll();getWeather();
+</script>
+</body>
+</html>
